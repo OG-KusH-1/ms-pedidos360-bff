@@ -17,8 +17,9 @@ public class KafkaTopicRequestDTO {
     private int partitions = 3;
 
     @Min(value = 1, message = "El factor de replicación debe ser al menos 1")
-    private short replicationFactor = 2;
+    private short replicationFactor = 3;
 
     private String retentionMs = "604800000"; // 7 días por defecto
+    private String retentionBytes = "52428800"; // 50 MB por partición
     private String cleanupPolicy = "delete";  // delete | compact | compact,delete
 }

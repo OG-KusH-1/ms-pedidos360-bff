@@ -2,6 +2,7 @@ package cl.duoc.pedidos360.bff.streaming.config;
 
 import cl.duoc.pedidos360.bff.streaming.dto.AnalyticsMetricEventDTO;
 import cl.duoc.pedidos360.bff.streaming.dto.OrderStreamEventDTO;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.AdminClientConfig;
@@ -13,7 +14,9 @@ import org.apache.kafka.common.serialization.StringDeserializer;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.kafka.annotation.KafkaListenerConfigurer;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistrar;
 import org.springframework.kafka.config.TopicBuilder;
 import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
@@ -21,21 +24,28 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.ContainerProperties;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
+import org.springframework.kafka.support.ExponentialBackOffWithMaxRetries;
 import org.springframework.kafka.support.serializer.ErrorHandlingDeserializer;
 import org.springframework.kafka.support.serializer.JsonDeserializer;
-import org.springframework.util.backoff.FixedBackOff;
+import org.springframework.messaging.handler.annotation.support.MethodArgumentNotValidException;
+import org.springframework.validation.beanvalidation.LocalValidatorFactoryBean;
 
 import java.util.HashMap;
 import java.util.Map;
 
 /**
  * Configuración central de Apache Kafka en ms-pedidos360-bff.
- * Declara los tópicos con sus particiones, factor de replicación, retención y cleanup.policy,
- * además de AdminClient, ErrorHandler con reintentos y Dead Letter Topic (DLT).
+ * - Declara los tópicos con 3 particiones, factor de replicación 3, min.insync.replicas=2,
+ *   políticas de retención por tiempo y bytes, y cleanup.policy.
+ * - Configura AdminClient, DefaultErrorHandler con ExponentialBackOff + DLT,
+ *   y habilita validación JSR-380 (@Valid) en los @KafkaListener.
  */
 @Configuration
+@RequiredArgsConstructor
 @Slf4j
-public class KafkaConfig {
+public class KafkaConfig implements KafkaListenerConfigurer {
+
+    private final LocalValidatorFactoryBean validator;
 
     @Value("${spring.kafka.bootstrap-servers}")
     private String bootstrapServers;
@@ -46,13 +56,16 @@ public class KafkaConfig {
     @Value("${app.kafka.topics.analytics-metrics}")
     private String analyticsMetricsTopic;
 
+    @Value("${app.kafka.topics.orders-alerts}")
+    private String ordersAlertsTopic;
+
     @Value("${app.kafka.topics.orders-dlt}")
     private String ordersDltTopic;
 
     @Value("${app.kafka.topics.partitions:3}")
     private int partitions;
 
-    @Value("${app.kafka.topics.replication-factor:2}")
+    @Value("${app.kafka.topics.replication-factor:3}")
     private short replicationFactor;
 
     @Value("${app.kafka.topics.orders-retention-ms:604800000}")
@@ -61,14 +74,23 @@ public class KafkaConfig {
     @Value("${app.kafka.topics.analytics-retention-ms:2592000000}")
     private String analyticsRetentionMs;
 
+    @Value("${app.kafka.topics.retention-bytes:52428800}")
+    private String retentionBytes;
+
     @Value("${app.kafka.topics.cleanup-policy-orders:delete}")
     private String cleanupPolicyOrders;
 
     @Value("${app.kafka.topics.cleanup-policy-analytics:compact,delete}")
     private String cleanupPolicyAnalytics;
 
+    @Override
+    public void configureKafkaListeners(KafkaListenerEndpointRegistrar registrar) {
+        // Activa validación automática JSR-380 (@Valid) en los payloads de @KafkaListener
+        registrar.setValidator(validator);
+    }
+
     // =========================================================================
-    // 1. DECLARACIÓN DE TÓPICOS (Particiones, Réplicas, Retención, Cleanup)
+    // 1. DECLARACIÓN DE TÓPICOS (3 Particiones, 3 Réplicas, Retención y Cleanup)
     // =========================================================================
 
     @Bean
@@ -77,8 +99,9 @@ public class KafkaConfig {
                 .partitions(partitions)
                 .replicas(replicationFactor)
                 .config(TopicConfig.RETENTION_MS_CONFIG, ordersRetentionMs)
+                .config(TopicConfig.RETENTION_BYTES_CONFIG, retentionBytes)
                 .config(TopicConfig.CLEANUP_POLICY_CONFIG, cleanupPolicyOrders)
-                .config(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, "1")
+                .config(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, "2")
                 .build();
     }
 
@@ -88,8 +111,21 @@ public class KafkaConfig {
                 .partitions(partitions)
                 .replicas(replicationFactor)
                 .config(TopicConfig.RETENTION_MS_CONFIG, analyticsRetentionMs)
+                .config(TopicConfig.RETENTION_BYTES_CONFIG, retentionBytes)
                 .config(TopicConfig.CLEANUP_POLICY_CONFIG, cleanupPolicyAnalytics)
-                .config(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, "1")
+                .config(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, "2")
+                .build();
+    }
+
+    @Bean
+    public NewTopic ordersAlertsTopic() {
+        return TopicBuilder.name(ordersAlertsTopic)
+                .partitions(partitions)
+                .replicas(replicationFactor)
+                .config(TopicConfig.RETENTION_MS_CONFIG, ordersRetentionMs)
+                .config(TopicConfig.RETENTION_BYTES_CONFIG, retentionBytes)
+                .config(TopicConfig.CLEANUP_POLICY_CONFIG, "delete")
+                .config(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, "2")
                 .build();
     }
 
@@ -99,6 +135,7 @@ public class KafkaConfig {
                 .partitions(partitions)
                 .replicas(replicationFactor)
                 .config(TopicConfig.RETENTION_MS_CONFIG, "1209600000") // 14 días
+                .config(TopicConfig.RETENTION_BYTES_CONFIG, retentionBytes)
                 .config(TopicConfig.CLEANUP_POLICY_CONFIG, "delete")
                 .build();
     }
@@ -117,32 +154,36 @@ public class KafkaConfig {
     }
 
     // =========================================================================
-    // 3. MANEJO DE ERRORES, REINTENTOS Y DEAD LETTER TOPIC (DLT)
+    // 3. MANEJO DE ERRORES, EXPONENTIAL BACKOFF Y DEAD LETTER TOPIC (DLT)
     // =========================================================================
 
     @Bean
     public DefaultErrorHandler kafkaErrorHandler(KafkaTemplate<String, Object> kafkaTemplate) {
-        // Si tras los reintentos sigue fallando, redirige al tópico .dlt conservando partición
+        // Si tras los reintentos exponenciales sigue fallando, redirige al tópico .dlt conservando partición
         DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
                 kafkaTemplate,
                 (record, ex) -> {
-                    log.error("[KAFKA-DLT-RECOVERER] Enviando mensaje fallido a DLT '{}'. Topic origen={}, Particion={}, Offset={}, Motivo={}",
+                    log.error("[KAFKA-DLT-RECOVERER] Agotados reintentos -> enviando a DLT '{}'. Topic={}, Partition={}, Offset={}, Motivo={}",
                             ordersDltTopic, record.topic(), record.partition(), record.offset(), ex.getMessage());
                     return new TopicPartition(ordersDltTopic, record.partition());
                 }
         );
 
-        // 2 reintentos adicionales (3 intentos en total) con 1 segundo de pausa entre cada intento
-        FixedBackOff backOff = new FixedBackOff(1000L, 2L);
+        // Exponential Backoff (1s -> 2s -> 4s) para evitar "Retry Storms"
+        ExponentialBackOffWithMaxRetries backOff = new ExponentialBackOffWithMaxRetries(2);
+        backOff.setInitialInterval(1000L);
+        backOff.setMultiplier(2.0);
+        backOff.setMaxInterval(4000L);
+
         DefaultErrorHandler errorHandler = new DefaultErrorHandler(recoverer, backOff);
 
         errorHandler.setRetryListeners((record, ex, deliveryAttempt) ->
-                log.warn("[KAFKA-RETRY] Reintento #{} para mensaje key='{}' en topic='{}' (partition={}, offset={}). Error: {}",
+                log.warn("[KAFKA-RETRY] Intento #{} (ExponentialBackOff) para key='{}' en topic='{}' (partition={}, offset={}). Error: {}",
                         deliveryAttempt, record.key(), record.topic(), record.partition(), record.offset(), ex.getMessage())
         );
 
-        // Excepciones de validación de payload no deben bloquear la partición: van directo a DLT tras backOff
-        errorHandler.addNotRetryableExceptions(IllegalArgumentException.class);
+        // Errores permanentes de validación de payload (JSR-380 / IllegalArgument) no bloquean la partición: van directo a DLT
+        errorHandler.addNotRetryableExceptions(IllegalArgumentException.class, MethodArgumentNotValidException.class);
         return errorHandler;
     }
 
@@ -197,6 +238,28 @@ public class KafkaConfig {
         factory.setConcurrency(3);
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
         factory.setCommonErrorHandler(kafkaErrorHandler);
+        return factory;
+    }
+
+    @Bean
+    public ConcurrentKafkaListenerContainerFactory<String, String> dltKafkaListenerContainerFactory() {
+        Map<String, Object> props = new HashMap<>();
+        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+        props.put(ConsumerConfig.GROUP_ID_CONFIG, "cg-dlt-monitor");
+        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
+        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+
+        ConcurrentKafkaListenerContainerFactory<String, String> factory =
+                new ConcurrentKafkaListenerContainerFactory<>();
+        factory.setConsumerFactory(new DefaultKafkaConsumerFactory<>(props));
+        factory.setConcurrency(1);
+        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
+        // Sin DeadLetterPublishingRecoverer para evitar reenvío cíclico sobre el mismo tópico DLT
+        factory.setCommonErrorHandler(new DefaultErrorHandler((record, ex) ->
+                log.error("[KAFKA-DLT-LISTENER-ERROR] Error leyendo registro DLT topic='{}', partition={}, offset={}: {}",
+                        record.topic(), record.partition(), record.offset(), ex.getMessage())));
         return factory;
     }
 }

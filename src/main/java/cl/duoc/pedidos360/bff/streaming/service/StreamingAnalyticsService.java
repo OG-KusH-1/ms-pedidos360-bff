@@ -13,7 +13,10 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Servicio de dominio para Analítica en Tiempo Real (Streaming).
- * Mantiene separación clara entre la lógica de negocio/analítica y la infraestructura Kafka.
+ * Implementa:
+ * 1. Separación limpia entre lógica de dominio y transporte Kafka.
+ * 2. Idempotencia de negocio (Check-then-Act) por eventId/metricId para entrega At-Least-Once.
+ * 3. Registro de mensajes DLT para inspección y reprocesamiento.
  */
 @Service
 @Slf4j
@@ -22,12 +25,16 @@ public class StreamingAnalyticsService {
     private final AtomicLong totalOrderEventsProcessed = new AtomicLong(0);
     private final AtomicLong totalMetricEventsProcessed = new AtomicLong(0);
     private final AtomicLong totalDltEvents = new AtomicLong(0);
+    private final AtomicLong totalDuplicatesIgnored = new AtomicLong(0);
 
+    private final Set<String> processedIds = ConcurrentHashMap.newKeySet();
     private final Map<String, AtomicLong> eventsByType = new ConcurrentHashMap<>();
     private final Map<String, AtomicLong> eventsByStatus = new ConcurrentHashMap<>();
     private final Deque<Map<String, Object>> recentEvents = new ConcurrentLinkedDeque<>();
+    private final Deque<Map<String, Object>> capturedDltPayloads = new ConcurrentLinkedDeque<>();
 
     private static final int MAX_RECENT_EVENTS = 25;
+    private static final int MAX_PROCESSED_CACHE = 10000;
 
     /**
      * Procesa un evento de dominio de orden proveniente del stream Kafka.
@@ -38,6 +45,14 @@ public class StreamingAnalyticsService {
         }
         if (event.isSimulateError()) {
             throw new IllegalStateException("Error simulado de negocio en procesamiento de stream para orden #" + event.getOrderId());
+        }
+
+        // Idempotencia de Negocio (Check-then-Act): evita procesar 2 veces ante entrega At-Least-Once
+        if (event.getEventId() != null && !registerIdempotentKey(event.getEventId())) {
+            totalDuplicatesIgnored.incrementAndGet();
+            log.warn("[ANALYTICS-IDEMPOTENCY] Evento duplicado ignorado (eventId={}) en partition={}, offset={}",
+                    event.getEventId(), partition, offset);
+            return;
         }
 
         totalOrderEventsProcessed.incrementAndGet();
@@ -68,6 +83,12 @@ public class StreamingAnalyticsService {
             throw new IllegalArgumentException("Payload inválido en AnalyticsMetricEventDTO: category es obligatoria");
         }
 
+        if (metric.getMetricId() != null && !registerIdempotentKey(metric.getMetricId())) {
+            totalDuplicatesIgnored.incrementAndGet();
+            log.warn("[ANALYTICS-IDEMPOTENCY] Métrica duplicada ignorada (metricId={})", metric.getMetricId());
+            return;
+        }
+
         totalMetricEventsProcessed.incrementAndGet();
         eventsByType.computeIfAbsent(metric.getCategory(), k -> new AtomicLong(0)).incrementAndGet();
 
@@ -82,8 +103,22 @@ public class StreamingAnalyticsService {
         ));
     }
 
-    public void registerDltEvent(String topic, int partition, long offset, String key, String detail) {
+    public void registerDltEvent(String topic, int partition, long offset, String key, Object rawPayload, String detail) {
         totalDltEvents.incrementAndGet();
+        Map<String, Object> dltEntry = new LinkedHashMap<>();
+        dltEntry.put("topic", topic);
+        dltEntry.put("partition", partition);
+        dltEntry.put("offset", offset);
+        dltEntry.put("key", key != null ? key : "null");
+        dltEntry.put("payload", rawPayload);
+        dltEntry.put("detail", detail);
+        dltEntry.put("timestamp", Instant.now().toString());
+
+        capturedDltPayloads.addFirst(dltEntry);
+        while (capturedDltPayloads.size() > MAX_RECENT_EVENTS) {
+            capturedDltPayloads.removeLast();
+        }
+
         recordRecentEvent(Map.of(
                 "topic", topic,
                 "partition", partition,
@@ -93,6 +128,28 @@ public class StreamingAnalyticsService {
                 "summary", detail,
                 "timestamp", Instant.now().toString()
         ));
+    }
+
+    public List<Map<String, Object>> drainCapturedDltEvents() {
+        List<Map<String, Object>> list = new ArrayList<>();
+        while (!capturedDltPayloads.isEmpty()) {
+            Map<String, Object> item = capturedDltPayloads.pollFirst();
+            if (item != null) {
+                list.add(item);
+            }
+        }
+        return list;
+    }
+
+    public List<Map<String, Object>> getCapturedDltEvents() {
+        return new ArrayList<>(capturedDltPayloads);
+    }
+
+    private boolean registerIdempotentKey(String id) {
+        if (processedIds.size() > MAX_PROCESSED_CACHE) {
+            processedIds.clear();
+        }
+        return processedIds.add(id);
     }
 
     private void recordRecentEvent(Map<String, Object> item) {
@@ -116,6 +173,8 @@ public class StreamingAnalyticsService {
         snapshot.put("totalOrderEventsProcessed", totalOrderEventsProcessed.get());
         snapshot.put("totalMetricEventsProcessed", totalMetricEventsProcessed.get());
         snapshot.put("totalDltEvents", totalDltEvents.get());
+        snapshot.put("totalDuplicatesIgnored", totalDuplicatesIgnored.get());
+        snapshot.put("pendingDltToReprocess", capturedDltPayloads.size());
         snapshot.put("eventsByType", byType);
         snapshot.put("eventsByStatus", byStatus);
         snapshot.put("recentEvents", new ArrayList<>(recentEvents));
