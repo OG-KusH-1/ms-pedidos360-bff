@@ -29,4 +29,13 @@ public interface RabbitAdminService {
     boolean deleteExchange(String exchangeName);
 
     void createBinding(CreateBindingDto dto);
+
+    /** Lista exchanges del vhost (excluye el default y los amq.*). */
+    List<ExchangeInfoDto> listExchanges();
+
+    /** Lista bindings del vhost (excluye los del exchange default). */
+    List<BindingInfoDto> listBindings();
+
+    /** Elimina el binding exchange -> cola con la routing key indicada. */
+    void deleteBinding(String exchange, String queue, String routingKey);
 }

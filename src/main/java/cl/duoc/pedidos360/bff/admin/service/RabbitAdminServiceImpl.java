@@ -6,7 +6,10 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.core.*;
 import org.springframework.amqp.rabbit.core.RabbitAdmin;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpHeaders;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestClient;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -27,6 +30,31 @@ import java.util.Properties;
 public class RabbitAdminServiceImpl implements RabbitAdminService {
 
     private final AmqpAdmin amqpAdmin;
+
+    /** URL base de la API de gestion de RabbitMQ (necesaria para listar exchanges/bindings). */
+    @Value("${app.rabbitmq.management-url:http://localhost:15672}")
+    private String managementUrl;
+
+    @Value("${spring.rabbitmq.username:guest}")
+    private String managementUser;
+
+    @Value("${spring.rabbitmq.password:guest}")
+    private String managementPassword;
+
+    private RestClient managementClient;
+
+    private synchronized RestClient managementClient() {
+        if (managementClient == null) {
+            String credentials = managementUser + ":" + managementPassword;
+            String basic = "Basic " + java.util.Base64.getEncoder()
+                    .encodeToString(credentials.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            managementClient = RestClient.builder()
+                    .baseUrl(managementUrl)
+                    .defaultHeader(HttpHeaders.AUTHORIZATION, basic)
+                    .build();
+        }
+        return managementClient;
+    }
 
     @Override
     public QueueInfoDto createQueue(CreateQueueDto dto) {
@@ -159,5 +187,66 @@ public class RabbitAdminServiceImpl implements RabbitAdminService {
 
         amqpAdmin.declareBinding(binding);
         log.info("[RabbitAdmin] Binding creado exitosamente");
+    }
+
+    @Override
+    public List<ExchangeInfoDto> listExchanges() {
+        log.info("[RabbitAdmin] Listando exchanges via Management API ({})", managementUrl);
+        List<Map<String, Object>> raw = managementClient().get()
+                .uri("/api/exchanges/%2F")
+                .retrieve()
+                .body(new org.springframework.core.ParameterizedTypeReference<List<Map<String, Object>>>() {});
+
+        List<ExchangeInfoDto> result = new ArrayList<>();
+        if (raw == null) {
+            return result;
+        }
+        for (Map<String, Object> e : raw) {
+            String name = String.valueOf(e.getOrDefault("name", ""));
+            if (name.isEmpty() || name.startsWith("amq.")) {
+                continue; // se excluyen el exchange default y los internos amq.*
+            }
+            result.add(ExchangeInfoDto.builder()
+                    .name(name)
+                    .type(String.valueOf(e.get("type")))
+                    .durable(Boolean.TRUE.equals(e.get("durable")))
+                    .autoDelete(Boolean.TRUE.equals(e.get("auto_delete")))
+                    .build());
+        }
+        return result;
+    }
+
+    @Override
+    public List<BindingInfoDto> listBindings() {
+        log.info("[RabbitAdmin] Listando bindings via Management API ({})", managementUrl);
+        List<Map<String, Object>> raw = managementClient().get()
+                .uri("/api/bindings/%2F")
+                .retrieve()
+                .body(new org.springframework.core.ParameterizedTypeReference<List<Map<String, Object>>>() {});
+
+        List<BindingInfoDto> result = new ArrayList<>();
+        if (raw == null) {
+            return result;
+        }
+        for (Map<String, Object> b : raw) {
+            String source = String.valueOf(b.getOrDefault("source", ""));
+            if (source.isEmpty()) {
+                continue; // se excluyen los bindings implicitos del exchange default
+            }
+            result.add(BindingInfoDto.builder()
+                    .source(source)
+                    .destination(String.valueOf(b.get("destination")))
+                    .destinationType(String.valueOf(b.get("destination_type")))
+                    .routingKey(String.valueOf(b.getOrDefault("routing_key", "")))
+                    .build());
+        }
+        return result;
+    }
+
+    @Override
+    public void deleteBinding(String exchange, String queue, String routingKey) {
+        log.info("[RabbitAdmin] Eliminando binding exchange '{}' -> cola '{}' (routing key '{}')",
+                exchange, queue, routingKey);
+        amqpAdmin.removeBinding(new Binding(queue, Binding.DestinationType.QUEUE, exchange, routingKey, null));
     }
 }

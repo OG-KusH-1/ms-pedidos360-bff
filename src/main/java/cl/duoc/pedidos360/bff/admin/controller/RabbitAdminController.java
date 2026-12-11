@@ -152,6 +152,33 @@ public class RabbitAdminController {
         ));
     }
 
+    @GetMapping("/exchanges")
+    public ResponseEntity<List<ExchangeInfoDto>> listExchanges() {
+        log.info("[REST] Listando exchanges");
+        return ResponseEntity.ok(rabbitAdminService.listExchanges());
+    }
+
+    @GetMapping("/bindings")
+    public ResponseEntity<List<BindingInfoDto>> listBindings() {
+        log.info("[REST] Listando bindings");
+        return ResponseEntity.ok(rabbitAdminService.listBindings());
+    }
+
+    @DeleteMapping("/bindings")
+    public ResponseEntity<Map<String, Object>> deleteBinding(
+            @RequestParam String exchange,
+            @RequestParam String queue,
+            @RequestParam String routingKey) {
+        log.info("[REST] Eliminando binding '{}' -> '{}' con key '{}'", exchange, queue, routingKey);
+        rabbitAdminService.deleteBinding(exchange, queue, routingKey);
+        return ResponseEntity.ok(Map.of(
+                "deleted", true,
+                "exchange", exchange,
+                "queue", queue,
+                "routingKey", routingKey
+        ));
+    }
+
     // =========================================================================
     // 4. ENDPOINT DE SIMULACIÓN Y PRUEBAS PARA LA DEFENSA
     // =========================================================================
