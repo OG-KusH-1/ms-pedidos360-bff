@@ -182,4 +182,67 @@ public class OrderController {
 
         return ResponseEntity.ok(updated);
     }
+    /**
+     * PUT /api/orders/{id}
+     *
+     * Actualiza descripcion y/o estado de un pedido (ambos campos opcionales).
+     * 200 con el pedido actualizado, 404 si no existe.
+     */
+    @PutMapping({"/{id}", "/{id}/"})
+    @PreAuthorize("hasAuthority('APPROLE_Operador') or hasAuthority('APPROLE_Admin') or hasAuthority('SCOPE_Write') or hasAuthority('SCOPE_Read')")
+    public ResponseEntity<?> updateOrder(
+            @PathVariable Long id,
+            @RequestBody Map<String, String> body,
+            @AuthenticationPrincipal Jwt jwt) {
+
+        Order order = orderRepository.findById(id).orElse(null);
+        if (order == null) {
+            return ResponseEntity.notFound().build();
+        }
+
+        String descripcion = body.get("descripcion");
+        String estado = body.get("estado");
+        String estadoAnterior = order.getEstado();
+
+        if (descripcion != null && !descripcion.isBlank()) {
+            order.setDescripcion(descripcion);
+        }
+        if (estado != null && !estado.isBlank()) {
+            order.setEstado(estado.toUpperCase());
+        }
+
+        Order updated = orderRepository.save(order);
+        log.info("[OrderController] PUT /api/orders/{} - Pedido actualizado (estado '{}' -> '{}')",
+                id, estadoAnterior, updated.getEstado());
+
+        String usuario = jwt != null ? jwt.getClaimAsString("preferred_username") : "sistema";
+        orderKafkaProducer.publishOrderEvent(updated, "ORDER_UPDATED", estadoAnterior, usuario, false);
+
+        return ResponseEntity.ok(updated);
+    }
+
+    /**
+     * DELETE /api/orders/{id}
+     *
+     * Elimina un pedido. 204 si se elimina, 404 si no existe.
+     * Publica el evento ORDER_DELETED en Kafka antes de borrar.
+     */
+    @DeleteMapping({"/{id}", "/{id}/"})
+    @PreAuthorize("hasAuthority('APPROLE_Operador') or hasAuthority('APPROLE_Admin') or hasAuthority('SCOPE_Write') or hasAuthority('SCOPE_Read')")
+    public ResponseEntity<Void> deleteOrder(
+            @PathVariable Long id,
+            @AuthenticationPrincipal Jwt jwt) {
+
+        Order order = orderRepository.findById(id).orElse(null);
+        if (order == null) {
+            return ResponseEntity.notFound().build();
+        }
+
+        String usuario = jwt != null ? jwt.getClaimAsString("preferred_username") : "sistema";
+        orderKafkaProducer.publishOrderEvent(order, "ORDER_DELETED", order.getEstado(), usuario, false);
+
+        orderRepository.delete(order);
+        log.info("[OrderController] DELETE /api/orders/{} - Pedido eliminado por {}", id, usuario);
+        return ResponseEntity.noContent().build();
+    }
 }
