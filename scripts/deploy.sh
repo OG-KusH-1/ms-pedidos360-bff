@@ -96,6 +96,14 @@ if ! sudo docker compose version &>/dev/null; then
     sudo chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
   fi
 fi
+# docker compose build (frontend) requiere el plugin buildx >= 0.17
+if ! sudo docker buildx version &>/dev/null; then
+  warn "Instalando plugin Docker Buildx..."
+  BX=$(curl -fsSL https://api.github.com/repos/docker/buildx/releases/latest | grep -m1 tag_name | cut -d'"' -f4)
+  sudo mkdir -p /usr/local/lib/docker/cli-plugins
+  sudo curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-buildx "https://github.com/docker/buildx/releases/download/${BX}/buildx-${BX}.linux-amd64"
+  sudo chmod +x /usr/local/lib/docker/cli-plugins/docker-buildx
+fi
 sudo docker compose version &>/dev/null || err "Docker Compose no quedó instalado."
 log "Docker activo. $(sudo docker compose version)"
 
