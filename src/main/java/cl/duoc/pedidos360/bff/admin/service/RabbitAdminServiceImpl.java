@@ -193,7 +193,7 @@ public class RabbitAdminServiceImpl implements RabbitAdminService {
     public List<ExchangeInfoDto> listExchanges() {
         log.info("[RabbitAdmin] Listando exchanges via Management API ({})", managementUrl);
         List<Map<String, Object>> raw = managementClient().get()
-                .uri("/api/exchanges/%2F")
+                .uri("/api/exchanges/{vhost}", "/")
                 .retrieve()
                 .body(new org.springframework.core.ParameterizedTypeReference<List<Map<String, Object>>>() {});
 
@@ -220,7 +220,7 @@ public class RabbitAdminServiceImpl implements RabbitAdminService {
     public List<BindingInfoDto> listBindings() {
         log.info("[RabbitAdmin] Listando bindings via Management API ({})", managementUrl);
         List<Map<String, Object>> raw = managementClient().get()
-                .uri("/api/bindings/%2F")
+                .uri("/api/bindings/{vhost}", "/")
                 .retrieve()
                 .body(new org.springframework.core.ParameterizedTypeReference<List<Map<String, Object>>>() {});
 
