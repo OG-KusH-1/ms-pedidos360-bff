@@ -73,8 +73,8 @@ public class SecurityConfig {
             .authorizeHttpRequests(auth -> auth
                 .requestMatchers("/actuator/health").permitAll()
                 .requestMatchers("/actuator/info").permitAll()
-                .requestMatchers("/api/admin/rabbitmq/**").permitAll() // Endpoints de administración RabbitMQ
-                .requestMatchers("/api/admin/kafka/**").permitAll()    // Endpoints de administración Kafka & Streaming Analytics
+                // Administración RabbitMQ / Kafka: también exige JWT válido de Entra ID (defensa en profundidad con el API Gateway)
+                .requestMatchers("/api/admin/**").authenticated()
                 .anyRequest().authenticated()  // Pedidos y catálogo requieren JWT
             )
 
